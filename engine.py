@@ -349,6 +349,11 @@ def _parse_panel_object(ptext, sec_id, sec_name):
     if m:
         p['vo'] = m.group(1)
 
+    # Movie mode: user-provided i2v camera motion (optional; otherwise inferred from beat)
+    m = re.search(r'motion:\s*"((?:[^"\\]|\\.)*)"', ptext)
+    if m:
+        p['motion'] = m.group(1)
+
     # Audio field (Movie mode: voice actor + SFX)
     am = re.search(r'audio:\s*\{([^}]+)\}', ptext)
     if am:
@@ -938,6 +943,47 @@ def _resize_for_api(img, max_size=768):
     if max(img.size) > max_size:
         img.thumbnail((max_size, max_size), Image.LANCZOS)
     return img
+
+
+def gen_end_frame(client, start_frame_path, motion_text, original_prompt="",
+                  extra_refs=None, max_retries=3):
+    """Generate the END frame of an i2v shot, referencing the START frame.
+
+    Uses the start frame as the primary reference so the end frame keeps the
+    same characters, environment, lighting, and color palette — only the
+    framing/focus/pose advances to match the motion.
+    """
+    if not _HAS_DIRECTOR:
+        raise RuntimeError("director.py not available — end-frame generation requires it.")
+    from director import build_end_frame_instruction
+
+    contents = []
+    if Path(start_frame_path).exists():
+        contents.append(_resize_for_api(Image.open(start_frame_path)))
+    else:
+        raise FileNotFoundError(f"Start frame not found: {start_frame_path}")
+
+    # Keep supporting refs small — start frame carries most consistency signal.
+    if extra_refs:
+        for rp in extra_refs[:2]:
+            if rp and Path(rp).exists():
+                contents.append(_resize_for_api(Image.open(rp)))
+
+    contents.append(build_end_frame_instruction(motion_text, original_prompt))
+
+    for attempt in range(max_retries):
+        try:
+            resp = client.models.generate_content(
+                model=get_active_model(), contents=contents, config=get_config()
+            )
+            adaptive_delay.success()
+            return extract_image(resp)
+        except Exception as e:
+            if "429" in str(e) and attempt < max_retries - 1:
+                adaptive_delay.rate_limited()
+                time.sleep(30 * (attempt + 1))
+                continue
+            raise
 
 
 def gen_single(client, prompt, ref_paths=None, max_retries=3):

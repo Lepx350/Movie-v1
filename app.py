@@ -15,13 +15,70 @@ from engine import (
     get_world_anchor, get_primary_style, get_secondary_style,
     get_char_base, get_grade_params, get_char_view_prompt, get_char_sheet_prompt, get_env_prompt,
     get_master_shot_prompt, get_style_anchor_prompt, score_consistency, build_adaptive_prompt, build_prompt,
-    get_config, gen_single, gen_chat_section, extract_image,
+    get_config, gen_single, gen_end_frame, gen_chat_section, extract_image,
     post_process, VisualMemoryBank, adaptive_delay,
     load_config, save_config,
     load_dynamic_characters, get_active_characters,
     load_dynamic_environments, get_active_environments, get_active_master_shots,
 )
+from director import infer_motion, detect_story_beat
 import engine
+
+
+# ── MOTION / END-FRAME HELPERS ──
+
+def _end_frame_path(out, panel):
+    fname = f"{panel.get('f', panel['id'])}.png"
+    return out / "scenes" / (fname[:-4] + "_end.png")
+
+def _motion_file_path(out, panel):
+    fname = f"{panel.get('f', panel['id'])}.png"
+    return out / "scenes" / (fname[:-4] + "_motion.txt")
+
+def _start_frame_path(out, panel):
+    fname = f"{panel.get('f', panel['id'])}.png"
+    # Prefer ungraded scenes/ so the end frame doesn't get double-graded downstream.
+    for d in ["scenes", "post_processed", "final"]:
+        p = out / d / fname
+        if p.exists():
+            return p
+    return out / "scenes" / fname
+
+def _motion_for_panel(panel):
+    """Return the motion text for a panel — user override or beat-inferred."""
+    override = panel.get("motion", "")
+    beat = detect_story_beat(panel.get("vo", ""), get_image_prompt(panel))
+    return infer_motion(beat, override), beat
+
+def _generate_end_frame_for_panel(client, panel, out, extra_refs=None, logger=None):
+    """Generate and save the end frame + motion.txt for one panel.
+    Returns (ok_bool, motion_text). Skips if start frame missing or end already done.
+    """
+    start = _start_frame_path(out, panel)
+    if not start.exists():
+        if logger: logger(f"no start frame for {panel.get('id')}")
+        return False, ""
+    end_path = _end_frame_path(out, panel)
+    motion_path = _motion_file_path(out, panel)
+    if end_path.exists() and motion_path.exists():
+        return True, motion_path.read_text(encoding="utf-8").strip()
+
+    motion, beat = _motion_for_panel(panel)
+    try:
+        img = gen_end_frame(
+            client, str(start), motion,
+            original_prompt=get_image_prompt(panel),
+            extra_refs=extra_refs or [],
+        )
+        if img:
+            end_path.parent.mkdir(parents=True, exist_ok=True)
+            end_path.write_bytes(img)
+            motion_path.write_text(motion, encoding="utf-8")
+            return True, motion
+        return False, motion
+    except Exception as e:
+        if logger: logger(f"end-frame fail: {str(e)[:60]}")
+        return False, motion
 
 app = Flask(__name__)
 
@@ -205,6 +262,8 @@ def run_step(step):
     elif step == "scenes":
         sec = data.get("section", "__ALL__")
         t = threading.Thread(target=run_scenes, args=(key, sec), daemon=True)
+    elif step == "end_frames":
+        t = threading.Thread(target=run_end_frames, args=(key,), daemon=True)
     elif step == "color_grade":
         t = threading.Thread(target=run_color_grade, daemon=True)
     elif step == "export":
@@ -245,13 +304,16 @@ def delete_panel():
     out = state["output_dir"]
     deleted = []
 
-    # Find and delete matching files in scenes/ and final/
+    # Find and delete matching files in scenes/ and final/ (incl. _end.png + _motion.txt)
     for folder in ["scenes", "final", "post_processed"]:
         d = out / folder
         if d.exists():
-            for f in d.glob(f"*{panel_id}*"):
-                f.unlink()
-                deleted.append(str(f.name))
+            for f in list(d.glob(f"*{panel_id}*")):
+                try:
+                    f.unlink()
+                    deleted.append(str(f.name))
+                except Exception:
+                    pass
 
     if deleted:
         return jsonify(ok=True, deleted=deleted)
@@ -272,6 +334,15 @@ def list_panels():
         chars = state["char_map"].get(pid, [])
         active_chars = get_active_characters()
         char_names = [active_chars.get(c, {}).get("name", c) for c in chars]
+        end_name = fname[:-4] + "_end.png"
+        end_done = any((out / d / end_name).exists() for d in ["final", "post_processed", "scenes"])
+        motion_txt = ""
+        mpath = _motion_file_path(out, p)
+        if mpath.exists():
+            try:
+                motion_txt = mpath.read_text(encoding="utf-8").strip()
+            except Exception:
+                motion_txt = ""
         result.append({
             "id": pid,
             "type": get_asset_type(p),
@@ -281,6 +352,8 @@ def list_panels():
             "chars": char_names,
             "env": state["env_map"].get(pid, ""),
             "done": done,
+            "end_done": end_done,
+            "motion": motion_txt or p.get("motion", ""),
             "edit": p.get("edit", ""),
             "text": p.get("text", ""),
             "voice": p.get("voice", ""),
@@ -401,8 +474,27 @@ def generate_one():
             if env_id: mb.update_env(env_id, str(out_path))
             mb.update_section(get_section(panel), str(out_path))
 
+        # Delete stale end frame / motion so they regenerate against the new start frame
+        old_end = _end_frame_path(out, panel)
+        old_motion = _motion_file_path(out, panel)
+        for stale in (old_end, old_motion):
+            if stale.exists():
+                try: stale.unlink()
+                except Exception: pass
+        for folder in ["post_processed", "final"]:
+            stale = out / folder / old_end.name
+            if stale.exists():
+                try: stale.unlink()
+                except Exception: pass
+
+        # Generate end frame (Movie mode i2v shot package)
+        end_ok, motion_text = _generate_end_frame_for_panel(
+            client, panel, out, extra_refs=refs
+        )
+
         return jsonify(ok=True, panel_id=panel_id, size=len(img),
-                      consistency_score=score, issues=issues)
+                      consistency_score=score, issues=issues,
+                      end_done=end_ok, motion=motion_text)
     except Exception as e:
         return jsonify(error=str(e)[:200]), 500
 
@@ -447,6 +539,39 @@ def preview_panel(panel_id):
                 if path.exists():
                     return send_file(str(path), mimetype="image/png")
     return "Not found", 404
+
+@app.route("/api/preview_end/<panel_id>")
+def preview_end(panel_id):
+    """Serve the END frame of an i2v shot package."""
+    if not state["output_dir"]:
+        return "No project loaded", 404
+    out = state["output_dir"]
+    for p in state.get("panels", []):
+        if p.get("id") == panel_id:
+            fname = f"{p.get('f', panel_id)}.png"
+            end_name = fname[:-4] + "_end.png"
+            for d in ["final", "post_processed", "scenes"]:
+                path = out / d / end_name
+                if path.exists():
+                    return send_file(str(path), mimetype="image/png")
+    return "Not found", 404
+
+@app.route("/api/motion/<panel_id>")
+def get_motion(panel_id):
+    """Return the saved motion prompt for a panel, if any."""
+    if not state["output_dir"]:
+        return jsonify(motion="", ok=False)
+    out = state["output_dir"]
+    for p in state.get("panels", []):
+        if p.get("id") == panel_id:
+            mp = _motion_file_path(out, p)
+            if mp.exists():
+                try:
+                    return jsonify(motion=mp.read_text(encoding="utf-8").strip(), ok=True)
+                except Exception:
+                    pass
+            return jsonify(motion=p.get("motion", ""), ok=True)
+    return jsonify(motion="", ok=False)
 
 @app.route("/api/panel_status")
 def panel_status():
@@ -952,7 +1077,46 @@ def run_full_pipeline(key):
         else:
             log("STEP 3: SCENES — all done, skipping", "ok")
 
-        # Step 4: Color Grade
+        # Step 3b: End frames (Movie mode i2v shot packages)
+        if state["stop"]: return
+        char_sheets_map = {}
+        for cid in get_active_characters():
+            sheet = out / "characters" / f"@{cid}.png"
+            if sheet.exists(): char_sheets_map[cid] = str(sheet)
+        env_refs_map = {}
+        for eid in get_active_environments():
+            master = out / "master_shots" / f"{eid}_master.png"
+            basic = out / "environments" / f"{eid}.png"
+            if master.exists(): env_refs_map[eid] = str(master)
+            elif basic.exists(): env_refs_map[eid] = str(basic)
+        end_todo = [
+            p for p in state.get("gen", [])
+            if get_asset_type(p) != 'fern'
+            and _start_frame_path(out, p).exists()
+            and not (_end_frame_path(out, p).exists() and _motion_file_path(out, p).exists())
+        ]
+        if end_todo:
+            log(f"STEP 3b: END FRAMES ({len(end_todo)})", "head")
+            for i, p in enumerate(end_todo):
+                if state["stop"]: return
+                prog(i + 1, len(end_todo))
+                pid = p['id']
+                pid_chars = state["char_map"].get(pid, [])
+                pid_env = state["env_map"].get(pid)
+                extra = []
+                for cid in pid_chars[:1]:
+                    if cid in char_sheets_map: extra.append(char_sheets_map[cid])
+                if pid_env and pid_env in env_refs_map:
+                    extra.append(env_refs_map[pid_env])
+                ok, motion = _generate_end_frame_for_panel(client, p, out, extra_refs=extra)
+                if ok: log(f"OK → {pid}_end · {motion}", "ok")
+                else: log(f"WARN {pid} end frame", "warn")
+                adaptive_delay.wait()
+            log("End frames done!", "ok")
+        else:
+            log("STEP 3b: END FRAMES — all done, skipping", "ok")
+
+        # Step 4: Color Grade (applies to BOTH start and end frames — they share dirs)
         src = out / "scenes"; dst = out / "post_processed"
         ungraded = [f for f in src.glob("*.png") if not (dst / f.name).exists()]
         if ungraded:
@@ -967,10 +1131,12 @@ def run_full_pipeline(key):
                 asset = get_asset_type(p)
                 if asset in ('media', 'unknown'): continue
                 fname = f"{p.get('f', p['id'])}.png"
-                s = dst / fname
-                if not s.exists(): s = src / fname
-                if not s.exists(): continue
-                shutil.copy2(str(s), str(final / fname))
+                end_name = fname[:-4] + "_end.png"
+                for name in (fname, end_name):
+                    s = dst / name
+                    if not s.exists(): s = src / name
+                    if not s.exists(): continue
+                    shutil.copy2(str(s), str(final / name))
             log("Grade + finalize done!", "ok")
         else:
             log("STEP 4: GRADE — all done, skipping", "ok")
@@ -1144,6 +1310,77 @@ def run_scenes(key, section_filter):
     finally:
         state["running"] = False
 
+def run_end_frames(key):
+    """Generate END frame + motion prompt for every panel that has a START frame.
+    Movie mode: turns each shot into an i2v-ready package."""
+    try:
+        if not state["output_dir"] or not state["panels"]:
+            log("ERROR: No storyboard uploaded", "fail"); return
+        client = get_client(key)
+        out = state["output_dir"]
+        all_gen = state.get("gen", [])
+
+        # Build per-panel ref list (char sheets + env ref) so end frame stays on-model.
+        char_sheets = {}
+        for cid in get_active_characters():
+            sheet = out / "characters" / f"@{cid}.png"
+            if sheet.exists():
+                char_sheets[cid] = str(sheet)
+        env_refs = {}
+        for eid in get_active_environments():
+            master = out / "master_shots" / f"{eid}_master.png"
+            basic = out / "environments" / f"{eid}.png"
+            if master.exists(): env_refs[eid] = str(master)
+            elif basic.exists(): env_refs[eid] = str(basic)
+
+        todo = []
+        for p in all_gen:
+            if get_asset_type(p) == 'fern':
+                continue  # skip non-cinematic panels
+            start = _start_frame_path(out, p)
+            end_path = _end_frame_path(out, p)
+            if not start.exists():
+                continue
+            if end_path.exists() and _motion_file_path(out, p).exists():
+                continue
+            todo.append(p)
+
+        total = len(todo)
+        log(f"STEP 3b: END FRAMES ({total} to generate)", "head")
+        if total == 0:
+            log("No end frames pending — all panels already have i2v shot packages.", "ok")
+            return
+
+        for i, p in enumerate(todo):
+            if state["stop"]: break
+            prog(i + 1, total)
+            pid = p['id']
+            pid_chars = state["char_map"].get(pid, [])
+            pid_env = state["env_map"].get(pid)
+            extra = []
+            for cid in pid_chars[:1]:  # one char sheet keeps payload small
+                if cid in char_sheets: extra.append(char_sheets[cid])
+            if pid_env and pid_env in env_refs:
+                extra.append(env_refs[pid_env])
+
+            log(f"[GEN END {i+1}/{total}] {pid}")
+            ok, motion = _generate_end_frame_for_panel(
+                client, p, out, extra_refs=extra,
+                logger=lambda m, pid=pid: log(f"{pid}: {m}", "warn"),
+            )
+            if ok:
+                log(f"OK → {pid}_end · {motion}", "ok")
+            else:
+                log(f"WARN {pid} end frame", "warn")
+            adaptive_delay.wait()
+
+        log("End frames done!", "ok")
+    except Exception as e:
+        log(f"END FRAMES ERROR: {str(e)[:120]}", "fail")
+    finally:
+        state["running"] = False
+
+
 def run_color_grade():
     try:
         if not state["output_dir"]:
@@ -1162,7 +1399,7 @@ def run_color_grade():
             except Exception as e:
                 log(f"FAIL {f.name}: {str(e)[:60]}", "fail")
 
-        # Auto-finalize
+        # Auto-finalize (copy both START and END frames if present)
         log("Finalizing → final/", "head")
         final = out / "final"; final.mkdir(exist_ok=True)
         copied = 0
@@ -1170,10 +1407,12 @@ def run_color_grade():
             asset = get_asset_type(p)
             if asset in ('media', 'unknown'): continue
             fname = f"{p.get('f', p['id'])}.png"
-            s = dst / fname
-            if not s.exists(): s = src / fname
-            if not s.exists(): continue
-            shutil.copy2(str(s), str(final / fname)); copied += 1
+            end_name = fname[:-4] + "_end.png"
+            for name in (fname, end_name):
+                s = dst / name
+                if not s.exists(): s = src / name
+                if not s.exists(): continue
+                shutil.copy2(str(s), str(final / name)); copied += 1
         log(f"{copied} images → final/", "ok")
     except Exception as e:
         log(f"GRADE ERROR: {str(e)[:120]}", "fail")
@@ -1192,6 +1431,20 @@ def run_export():
             for d in [final_dir, pp_dir, scenes_dir]:
                 if (d / fname).exists(): return d / fname
             return None
+
+        def find_end_img(p):
+            fname = f"{p.get('f', p['id'])}.png"
+            end_name = fname[:-4] + "_end.png"
+            for d in [final_dir, pp_dir, scenes_dir]:
+                if (d / end_name).exists(): return d / end_name
+            return None
+
+        def find_motion(p):
+            mp = _motion_file_path(out, p)
+            if mp.exists():
+                try: return mp.read_text(encoding="utf-8").strip()
+                except Exception: return ""
+            return p.get("motion", "")
 
         log("STEP 5: EXPORTING", "head")
         sections = []; sec_dict = {}
@@ -1221,6 +1474,11 @@ def run_export():
 .vo{{background:#131820;border-left:3px solid #2dd4bf;border-radius:6px;padding:10px 14px;margin:8px 0;font-size:13px;color:#e6edf3}}
 .meta{{font-size:11px;color:#484f58;margin-top:8px}}.meta span{{color:#8b949e}}
 .cam{{background:#0f766e15;border:1px solid #0f766e33;border-radius:6px;padding:8px 12px;margin-top:6px;font-size:11px;color:#2dd4bf}}
+.shot-pair{{display:grid;grid-template-columns:1fr 1fr;gap:2px;background:#1c2333}}
+.shot-pair img{{width:100%;display:block}}
+.shot-label{{position:absolute;top:6px;left:6px;background:rgba(7,9,14,.78);color:#2dd4bf;font-family:'JetBrains Mono',monospace;font-size:10px;padding:2px 6px;border-radius:4px;letter-spacing:.5px}}
+.shot-cell{{position:relative}}
+.motion{{background:#7c3aed15;border:1px solid #7c3aed33;border-radius:6px;padding:8px 12px;margin-top:6px;font-size:11px;color:#a78bfa;font-family:'JetBrains Mono',monospace}}
 </style></head><body>
 <div class="header"><div class="title">VISUAL PRODUCTION BIBLE</div>
 <div class="sub">v10.7 · {datetime.now().strftime('%Y-%m-%d %H:%M')} · {style_name} · {len(state["panels"])} panels · {img_count} images</div></div>'''
@@ -1233,7 +1491,20 @@ def run_export():
                 cold = p.get('co', p.get('coldOpen', 0))
                 al = {"noir":"Primary","fern":"Secondary"}.get(asset, asset)
                 img_path = find_img(p)
-                if img_path:
+                end_path = find_end_img(p)
+                motion_text = find_motion(p)
+                if img_path and end_path:
+                    b64_s = base64.b64encode(img_path.read_bytes()).decode()
+                    b64_e = base64.b64encode(end_path.read_bytes()).decode()
+                    img_html = (
+                        f'<div class="shot-pair">'
+                        f'<div class="shot-cell"><span class="shot-label">START</span>'
+                        f'<img src="data:image/png;base64,{b64_s}" alt="{pid} start"></div>'
+                        f'<div class="shot-cell"><span class="shot-label">END</span>'
+                        f'<img src="data:image/png;base64,{b64_e}" alt="{pid} end"></div>'
+                        f'</div>'
+                    )
+                elif img_path:
                     b64 = base64.b64encode(img_path.read_bytes()).decode()
                     img_html = f'<img src="data:image/png;base64,{b64}" alt="{pid}">'
                 else:
@@ -1249,6 +1520,8 @@ def run_export():
                     html += f'<div class="cam" style="border-color:#fbbf2444;color:#fbbf24">📝 {p["text"]}</div>'
                 if vo: html += f'<div class="vo">🎙 {vo}</div>'
                 if cam: html += f'<div class="cam">🎥 {cam}</div>'
+                if motion_text:
+                    html += f'<div class="motion">↳ i2v motion: {motion_text}</div>'
                 if p.get('voice'):
                     sfx_note = f" | SFX: {p['sfx']}" if p.get("sfx") else ""
                     html += f'<div class="meta">🎤 Voice: {p["voice"]}{sfx_note}</div>'
