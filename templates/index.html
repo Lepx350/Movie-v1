@@ -88,6 +88,12 @@ body{font-family:'Outfit',system-ui,sans-serif;background:var(--bg);color:var(--
 .panel-img img{width:100%;height:100%;object-fit:cover;display:block}
 .panel-img .empty-shot{width:100%;height:100%;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:6px;color:var(--t3)}
 .panel-img .empty-shot .big{font-size:28px;opacity:.3}
+.shot-dual{display:grid;grid-template-columns:1fr 1fr;gap:2px;background:var(--bdr)}
+.shot-dual .shot-cell{position:relative;aspect-ratio:16/9;overflow:hidden;cursor:pointer}
+.shot-dual .shot-cell img{width:100%;height:100%;object-fit:cover;display:block}
+.shot-tag{position:absolute;top:6px;left:6px;background:rgba(7,9,14,.72);color:var(--m);font-family:'Geist Mono',monospace;font-size:9px;padding:2px 6px;border-radius:4px;letter-spacing:.5px;pointer-events:none}
+.motion-line{background:rgba(124,58,237,.08);border:1px solid rgba(124,58,237,.2);border-radius:6px;padding:6px 10px;margin-top:6px;font-family:'Geist Mono',monospace;font-size:10px;color:var(--v);line-height:1.4}
+.motion-line .mlbl{color:var(--t3);margin-right:6px}
 .panel-body{padding:10px 12px}
 .panel-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px}
 .panel-id{font-family:'Geist Mono',monospace;font-size:11px;color:var(--m);font-weight:600}
@@ -261,6 +267,9 @@ body{font-family:'Outfit',system-ui,sans-serif;background:var(--bg);color:var(--
       <button class="batch-btn stop hidden" onclick="stopRun()" id="batchStop">■ Stop</button>
       <button class="batch-btn secondary" onclick="run('export')">↗ Export</button>
     </div>
+    <div class="batch-row">
+      <button class="batch-btn secondary" onclick="run('end_frames')" title="Generate END frames + motion for every panel that has a START frame">🎬 Gen End Frames (i2v)</button>
+    </div>
   </div>
 
   <!-- TAB: LOG -->
@@ -351,12 +360,24 @@ function renderPanels(){
       <div class="col-b open" id="sec-body-${secIdx}">`;
     }
     const done=p.done;
+    const endDone=!!p.end_done;
     const imgSrc=done?`/api/preview/${p.id}`:'';
+    const endSrc=endDone?`/api/preview_end/${p.id}`:'';
     const badge=p.type==='noir'?'badge-noir':'badge-fern';
+    let imgBlock;
+    if(done && endDone){
+      imgBlock=`<div class="shot-dual">
+        <div class="shot-cell" onclick="openPv('${imgSrc}','${p.id} · START')"><img src="${imgSrc}" loading="lazy"><span class="shot-tag">START</span></div>
+        <div class="shot-cell" onclick="openPv('${endSrc}','${p.id} · END')"><img src="${endSrc}" loading="lazy"><span class="shot-tag" style="color:var(--v)">END</span></div>
+      </div>`;
+    } else if(done){
+      imgBlock=`<div class="panel-img" onclick="openPv('${imgSrc}','${p.id}')"><img src="${imgSrc}" loading="lazy"></div>`;
+    } else {
+      imgBlock=`<div class="panel-img"><div class="empty-shot"><div class="big">◇</div><span style="font-size:10px;font-family:'Geist Mono',monospace">${p.id}</span></div></div>`;
+    }
+    const motionHtml=(done && p.motion)?`<div class="motion-line" title="Paste into your i2v tool"><span class="mlbl">↳ motion</span>${p.motion}</div>`:'';
     html+=`<div class="panel ${done?'done':''}" id="panel-${p.id}" data-section="${p.section}">
-      <div class="panel-img" ${done?`onclick="openPv('${imgSrc}','${p.id}')"`:''}">
-        ${done?`<img src="${imgSrc}" loading="lazy">`:`<div class="empty-shot"><div class="big">◇</div><span style="font-size:10px;font-family:'Geist Mono',monospace">${p.id}</span></div>`}
-      </div>
+      ${imgBlock}
       <div class="panel-body">
         <div class="panel-top">
           <span class="panel-id">${p.id}</span>
@@ -364,6 +385,7 @@ function renderPanels(){
           ${p.chars.length?`<span style="font-family:'Geist Mono',monospace;font-size:9px;color:var(--t3)">@${p.chars[0]}</span>`:''}
         </div>
         ${p.vo?`<div class="panel-vo" onclick="this.classList.toggle('expanded')" style="cursor:pointer">"${p.vo}"</div>`:''}
+        ${motionHtml}
         <div class="panel-actions">
           <button class="p-btn ${done?'redo':'gen'}" id="btn-${p.id}" onclick="genOne('${p.id}')">${done?'Redo':'Generate'}</button>
         </div>
@@ -404,24 +426,24 @@ async function genOne(pid){
       const score = data.consistency_score || 0;
       const scoreColor = score >= 80 ? 'var(--m)' : score >= 60 ? 'var(--a)' : 'var(--r)';
       const scoreLabel = score >= 80 ? '✓' : score >= 60 ? '~' : '✗';
-      toast(`${pid} done ${scoreLabel} ${score ? `(${score}/100)` : ''}`);
-      // Refresh just this panel
+      const endBadge = data.end_done ? ' · end ✓' : '';
+      toast(`${pid} done ${scoreLabel} ${score ? `(${score}/100)` : ''}${endBadge}`);
+      // Update the panel in our local cache so renderPanels picks up end_done + motion
+      const pObj = allPanels.find(x=>x.id===pid);
+      if(pObj){
+        pObj.done=true;
+        pObj.end_done=!!data.end_done;
+        if(data.motion) pObj.motion=data.motion;
+      }
+      // Re-render the whole list — lightweight, ensures start/end/motion all show correctly.
+      renderPanels();
       const card=$('panel-'+pid);
-      if(card){
-        const imgDiv=card.querySelector('.panel-img');
-        imgDiv.innerHTML=`<img src="/api/preview/${pid}?t=${Date.now()}" loading="lazy">`;
-        imgDiv.onclick=()=>openPv(`/api/preview/${pid}?t=${Date.now()}`,pid);
-        card.classList.add('done');
-        // Show score badge
-        if(score && score < 100){
-          const scoreBadge = card.querySelector('.score-badge');
-          if(scoreBadge) scoreBadge.remove();
-          const badge = document.createElement('span');
-          badge.className='score-badge';
-          badge.style.cssText=`font-family:'Geist Mono',monospace;font-size:9px;padding:2px 6px;border-radius:4px;background:${scoreColor}22;color:${scoreColor};margin-left:auto`;
-          badge.textContent=`${score}/100`;
-          card.querySelector('.panel-top').appendChild(badge);
-        }
+      if(card && score && score < 100){
+        const badge = document.createElement('span');
+        badge.className='score-badge';
+        badge.style.cssText=`font-family:'Geist Mono',monospace;font-size:9px;padding:2px 6px;border-radius:4px;background:${scoreColor}22;color:${scoreColor};margin-left:auto`;
+        badge.textContent=`${score}/100`;
+        card.querySelector('.panel-top').appendChild(badge);
       }
       btn.className='p-btn redo';btn.textContent='Redo';
       // Update count

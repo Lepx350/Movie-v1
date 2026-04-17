@@ -530,6 +530,91 @@ def get_beat_for_logging(vo_text: str, prompt_text: str = "") -> str:
     return detect_story_beat(vo_text, prompt_text)
 
 
+# ═══════════════════════════════════════════════════════════
+# MOTION INFERENCE (for image-to-video shot packages)
+# ═══════════════════════════════════════════════════════════
+
+_MOTION_BY_BEAT = {
+    "establishing": [
+        "slow aerial push-in toward the scene",
+        "crane up revealing the environment",
+        "wide dolly reveal moving forward",
+        "slow drone descent into the location",
+    ],
+    "tension": [
+        "slow creeping push-in on the subject",
+        "locked-off hold as the subject approaches",
+        "slow dolly tightening the frame",
+        "gentle handheld drift closer",
+    ],
+    "action": [
+        "fast whip pan following the subject",
+        "rapid tracking dolly alongside movement",
+        "handheld shake with forward thrust",
+        "crash zoom onto the action",
+    ],
+    "revelation": [
+        "rapid push-in to the key detail",
+        "crash zoom onto the subject",
+        "rack focus from foreground to subject",
+        "sharp dolly-in revealing the subject",
+    ],
+    "emotional": [
+        "gentle dolly-in on the face",
+        "slow orbit around the subject",
+        "handheld drift closer, intimate",
+        "soft pull focus to the subject's eyes",
+    ],
+    "aftermath": [
+        "slow pull-out widening the frame",
+        "crane up and away from the subject",
+        "static hold as light slowly fades",
+        "slow backward dolly revealing the aftermath",
+    ],
+}
+
+
+def infer_motion(beat: str, override: str = "") -> str:
+    """Infer a natural-language camera motion description for a shot.
+
+    If override is provided (from panel.motion field), return it verbatim.
+    Otherwise pick a motion appropriate for the story beat.
+    """
+    if override and override.strip():
+        return override.strip()
+    import random
+    options = _MOTION_BY_BEAT.get(beat, _MOTION_BY_BEAT["tension"])
+    return random.choice(options)
+
+
+def build_end_frame_instruction(motion: str, original_prompt: str = "") -> str:
+    """Build the instruction for generating the END frame of an i2v shot.
+
+    The model receives the START frame as the primary reference image and must
+    produce the END frame — same world, characters, lighting, palette — but
+    advanced to the end of the specified motion.
+    """
+    scene_tail = f" Original scene description: {original_prompt}" if original_prompt else ""
+    return (
+        "END FRAME of an image-to-video shot. "
+        "The reference image provided is the START frame. "
+        f"Camera motion between start and end: {motion}. "
+        "Generate the END frame — KEEP the same location, same characters, same clothing, "
+        "same lighting, same color palette, same art direction as the start frame. "
+        "Show the scene AFTER the motion completes: "
+        "push-in / dolly-in → tighter framing on the same subject; "
+        "pull-out / crane-away → wider framing revealing more environment; "
+        "pan / tilt → shifted framing showing an adjacent portion of the same scene; "
+        "whip pan / tracking → the subject has moved along the path of motion; "
+        "crash zoom → dramatically tighter on the key subject; "
+        "rack focus → the focal point has shifted, rest blurred; "
+        "orbit → same subject seen from a slightly different angle. "
+        "Do NOT change character identities, outfits, or the environment. "
+        "Only adjust framing, focus, or pose to match the motion endpoint."
+        + scene_tail
+    )
+
+
 if __name__ == "__main__":
     test_panels = [
         ("It's Monday morning, August 8th, 2005. Fortaleza, Brazil.", "Wide shot of bank exterior at dawn"),
